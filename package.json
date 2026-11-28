@@ -1,0 +1,19 @@
+{
+  "name": "rule-sync-service",
+  "version": "1.0.0",
+  "private": true,
+  "description": "单机规则消息服务：基线快照 + 提交顺序增量日志，断线可续传，留存可回收",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --no-warnings dist/server-main.js",
+    "client": "node --no-warnings dist/client.js",
+    "verify": "npm run build && node --no-warnings dist/verify.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}
