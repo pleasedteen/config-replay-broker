@@ -1,7 +1,7 @@
 /**
  * 端到端验证（一条命令：npm run verify）。
  * 自带验证数据：21 条 4 KiB 小规则 + 1 条 32 MiB 不可压缩规则 +
- * 8 个版本的 4 KiB 目标规则，全部在运行时随机生成。
+ * 8 个版本的 4 KiB 目标规则 + 4 条 32 MiB 随机规则，全部在运行时随机生成。
  *
  * 覆盖：
  *  A. 分页基线 / 未确认重投 / 乱序确认拒绝 / 增量按序 / 删除语义
@@ -11,18 +11,23 @@
  *  D. 空间断言：第二次维护后数据目录比第一次维护后最多增加 32 MiB
  *  E. 留存到期后 ROUND_NEEDS_REBUILD，另开一轮获取新基线
  *  F. 旧数据空间回收（删除 32 MiB 规则并维护后，目录回缩约 32 MiB）
+ *  H. 基线分页下载内存：同页 4×32 MiB，两个同时暂停的下载连接不阻塞
+ *     发布/健康/留存裁剪；裁剪后已开始传输的页面仍完整返回开轮版本，
+ *     传完/断开后无引用正文可回收；全程服务峰值 RSS ≤ 同库空闲基线 + 96 MiB
  */
 import { spawn, ChildProcess } from 'node:child_process';
-import { randomFillSync } from 'node:crypto';
+import { randomFillSync, createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import {
   mkdirSync,
   readdirSync,
+  readFileSync,
   statSync,
   writeFileSync,
   rmSync,
   existsSync,
 } from 'node:fs';
+import { request as httpRequest, IncomingMessage } from 'node:http';
 import { join, resolve } from 'node:path';
 import { getFreePort } from './net-util';
 
@@ -229,6 +234,71 @@ function openLogFd(p: string): number {
   return fs.openSync(p, 'a');
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- H 组：进程 RSS 与暂停下载 ----------
+/** 读 /proc/<pid>/status 的 VmRSS（当前）或 VmHWM（历史峰值），单位 KiB。 */
+function readProcKb(pid: number, field: 'VmRSS' | 'VmHWM'): number {
+  const s = readFileSync(`/proc/${pid}/status`, 'utf8');
+  const m = s.match(new RegExp(`^${field}:\\s*(\\d+) kB`, 'm'));
+  if (!m) throw new Error(`读不到 /proc/${pid}/status 的 ${field}`);
+  return Number(m[1]);
+}
+
+interface PausedDownload {
+  /** 响应头已到达（传输已开始） */
+  readonly headers: Promise<void>;
+  /** 恢复读取（此前一直保持暂停，靠 TCP 背压让服务进程停止发送） */
+  resume(): void;
+  /** 直接断开连接 */
+  destroy(): void;
+  /** 完整响应体（resume 之后才会兑现） */
+  text(): Promise<string>;
+}
+
+/** 发起一个 baseline/pull 请求但暂停读取响应，模拟“慢/暂停的下载连接”。 */
+function startPausedDownload(path: string): PausedDownload {
+  const req = httpRequest(`${baseUrl}${path}`, { method: 'POST', agent: false });
+  const chunks: Buffer[] = [];
+  let resRef: IncomingMessage | null = null;
+  let resolveHeaders!: () => void;
+  let rejectHeaders!: (e: Error) => void;
+  let resolveText!: (t: string) => void;
+  let rejectText!: (e: Error) => void;
+  const headers = new Promise<void>((res, rej) => {
+    resolveHeaders = res;
+    rejectHeaders = rej;
+  });
+  const text = new Promise<string>((res, rej) => {
+    resolveText = res;
+    rejectText = rej;
+  });
+  // 允许调用方只暂停/断开而不消费响应体（拒绝不算未处理）。
+  text.catch(() => {});
+  headers.catch(() => {});
+  req.on('response', (res) => {
+    resRef = res;
+    res.pause(); // 不读取：TCP 接收窗口收缩，背压传导到服务进程
+    resolveHeaders();
+    res.on('error', rejectText);
+  });
+  req.on('error', (e) => {
+    rejectHeaders(e);
+    rejectText(e);
+  });
+  req.end();
+  return {
+    headers,
+    resume: () => {
+      const res = resRef;
+      if (!res) throw new Error('响应头还没到，不能恢复读取');
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => resolveText(Buffer.concat(chunks).toString('utf8')));
+      res.resume();
+    },
+    destroy: () => req.destroy(),
+    text: () => text,
+  };
+}
 
 function cli(args: string[]): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -516,6 +586,128 @@ async function main(): Promise<void> {
     hFinal.blobBytes < 1 * MIB && hFinal.currentRules < 60,
     `blobBytes=${(hFinal.blobBytes / KIB).toFixed(1)} KiB，当前规则数=${hFinal.currentRules}`,
   );
+
+  // ---- H. 基线分页下载的内存占用与背压行为 ----
+  section('H. 同页 4×32 MiB 基线下载：暂停不阻塞管理面，裁剪不伤传输中页面，峰值 RSS 受限');
+  // H1. 换到只含 4 条 32 MiB 随机规则的库，保证它们同处一页
+  await stopServer();
+  rmSync(DATA_DIR, { recursive: true, force: true });
+  mkdirSync(DATA_DIR, { recursive: true });
+  await startServer();
+  const memKeys = ['mem-0', 'mem-1', 'mem-2', 'mem-3'];
+  const memHash = new Map<string, string>();
+  for (const k of memKeys) {
+    const b = randomBytes(BIG_SIZE);
+    memHash.set(k, createHash('sha256').update(b).digest('hex'));
+    await publish(k, b);
+  }
+  await maintain(RETENTION); // 让库文件稳定（WAL 回卷），随后重启得到干净进程
+
+  // H2. 重启服务：新进程的 VmHWM 清零，测得“同库空闲基线”RSS
+  await restartServer('H 组同库空闲基线');
+  await sleep(500); // 等启动期的懒分配落定
+  const idleRssKb = readProcKb(server!.pid!, 'VmRSS');
+
+  // H3. 开一轮：4 条 32 MiB 规则同处一页
+  const mr = await openRound('mem', 4);
+  check(
+    'H: 四条 32 MiB 规则同处一页',
+    mr.baselineTotalPages === 1 && mr.baselineTotalEntries === 4,
+    `totalPages=${mr.baselineTotalPages} totalEntries=${mr.baselineTotalEntries} pageSize=${mr.pageSize}`,
+  );
+
+  // H4. 两个同时暂停的下载连接（响应头到 = 页面传输已开始）
+  const dl1 = startPausedDownload('/rounds/mem/baseline/pull');
+  const dl2 = startPausedDownload('/rounds/mem/baseline/pull');
+  await Promise.all([dl1.headers, dl2.headers]);
+  await sleep(400); // 两个连接都停在背压上
+
+  // H5. 恢复读取之前：发布、健康查询、按配置执行的留存裁剪都必须完成
+  const probeSeqH = await publish('mem-probe', randomBytes(SMALL_SIZE));
+  const hMid = await health();
+  for (const k of memKeys) await del(k);
+  for (let i = 0; i < 12; i++) await publish(`mem-flood-${i}`, randomBytes(64));
+  const mH1 = await maintain(RETENTION); // cutoff 越过 mem 轮的基线快照与提交
+  check(
+    'H: 两个下载暂停期间，发布/健康/删除/留存裁剪全部完成',
+    probeSeqH > 0 && hMid.ok === true && mH1.commitsDeleted > 0 && mH1.snapshotsDeleted >= 1,
+    `probe seq=${probeSeqH}，裁剪删除提交 ${mH1.commitsDeleted} 条、快照 ${mH1.snapshotsDeleted} 个`,
+  );
+  check(
+    'H: 传输中页面引用的正文未被裁剪回收',
+    mH1.blobsDeleted === 0,
+    `blobsDeleted=${mH1.blobsDeleted}（4 个 32 MiB 正文被下载连接钉住）`,
+  );
+
+  // H6. 连接 1 恢复读取：即使发生过裁剪，也要完整返回开轮版本
+  dl1.resume();
+  const page1 = JSON.parse(await dl1.text());
+  const pageShapeOk =
+    page1.ok === true && page1.phase === 'baseline' && page1.page === 1 &&
+    page1.totalPages === 1 && page1.totalEntries === 4 &&
+    Array.isArray(page1.entries) && page1.entries.length === 4;
+  let bodiesOk = pageShapeOk;
+  if (pageShapeOk) {
+    for (let i = 0; i < memKeys.length; i++) {
+      const e = page1.entries[i];
+      if (
+        e.key !== memKeys[i] || e.op !== 'upsert' || e.size !== BIG_SIZE ||
+        Object.keys(e).join(',') !== 'key,op,size,bodyBase64'
+      ) {
+        bodiesOk = false;
+        break;
+      }
+      const h = createHash('sha256').update(Buffer.from(e.bodyBase64, 'base64')).digest('hex');
+      if (h !== memHash.get(memKeys[i])) {
+        bodiesOk = false;
+        break;
+      }
+    }
+  }
+  check(
+    'H: 裁剪后开始读取的连接仍拿到完整的开轮版本（页码/条目顺序/正文逐条一致）',
+    pageShapeOk && bodiesOk,
+    `page=${page1.page} entries=${page1.entries?.length} 正文哈希逐条一致=${bodiesOk}`,
+  );
+
+  // H7. 过窗轮次的后续请求仍返回 ROUND_NEEDS_REBUILD
+  const rebuildSnap = await apiExpect(410, 'ROUND_NEEDS_REBUILD', 'POST', '/rounds/mem/baseline/pull');
+  check(
+    'H: 基线快照缺口报 missingSnapshot',
+    rebuildSnap.json.missingSnapshot === true,
+    `missingSnapshot=${rebuildSnap.json.missingSnapshot}`,
+  );
+  await ackBaseline('mem', 1); // 最后一页确认完进入增量阶段
+  const rebuildSeq = await apiExpect(410, 'ROUND_NEEDS_REBUILD', 'POST', '/rounds/mem/delta/pull');
+  check(
+    'H: 增量缺口报 missingSeq',
+    typeof rebuildSeq.json.missingSeq === 'number',
+    `missingSeq=${rebuildSeq.json.missingSeq}`,
+  );
+
+  // H8. 连接 2 直接断开：其钉住的正文随之释放
+  dl2.destroy();
+  let mH2 = await maintain(RETENTION);
+  for (let i = 0; i < 15 && mH2.blobsDeleted < 4; i++) {
+    await sleep(200); // 等服务进程感知连接断开并解除钉住
+    mH2 = await maintain(RETENTION);
+  }
+  const hAfterH = await health();
+  check(
+    'H: 传完/断开后无引用正文被回收',
+    mH2.blobsDeleted >= 4 && hAfterH.blobBytes < 1 * MIB,
+    `blobsDeleted=${mH2.blobsDeleted}，回收 ${(mH2.bytesReclaimed / MIB).toFixed(1)} MiB，库内正文 ${(hAfterH.blobBytes / KIB).toFixed(0)} KiB`,
+  );
+
+  // H9. 全程服务峰值 RSS 较同库空闲基线最多增加 96 MiB
+  const peakRssKb = readProcKb(server!.pid!, 'VmHWM');
+  const rssGrowthKb = peakRssKb - idleRssKb;
+  check(
+    'H: 全程峰值 RSS 较同库空闲基线 ≤ 96 MiB',
+    rssGrowthKb <= 96 * 1024,
+    `空闲 ${(idleRssKb / 1024).toFixed(1)} MiB -> 峰值 ${(peakRssKb / 1024).toFixed(1)} MiB，增加 ${(rssGrowthKb / 1024).toFixed(1)} MiB`,
+  );
+  await apiOk('DELETE', '/rounds/mem');
 
   await stopServer();
 
